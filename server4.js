@@ -2,6 +2,7 @@ const express = require('express');
 const sharp = require('sharp');
 const { GifWriter } = require('omggif');
 const path = require('path');
+const fs = require('fs');
 
 const app = express();
 const PORT = 3000;
@@ -10,46 +11,85 @@ const PORT = 3000;
 // WORD GENERATOR & DICTIONARY LOGIC
 // ==========================================
 
+const dictionaryFiles = {
+  names:      { file: 'names.json',      fallback: ['sample', 'alpha', 'beta'] },
+  verbs:      { file: 'verbs.json',      fallback: ['renders', 'builds', 'scales'] },
+  adverbs:    { file: 'adverbs.json',    fallback: ['quickly', 'smoothly', 'natively'] },
+  adjectives: { file: 'adjectives.json', fallback: ['modular', 'custom', 'flexible'] }
+};
+
+const dictCache = {};
+
 /**
- * Safely load a JSON array from the ./data/ directory.
- * If the file is missing or malformed, it returns a safe fallback array.
+ * Returns the word list for a category (./data/<category>.json).
+ * The file is re-read automatically whenever its modified time changes,
+ * so editing the JSON does not require a server restart.
+ * Falls back to a small default list if the file is missing or malformed.
  */
-function safeRequireJson(relativePath, fallbackArray) {
+function getDictionary(category) {
+  const entry = dictionaryFiles[category] || dictionaryFiles.names;
+  const filePath = path.join(__dirname, 'data', entry.file);
   try {
-    const loadedData = require(relativePath);
-    if (Array.isArray(loadedData) && loadedData.length > 0) {
-      return loadedData;
+    const mtime = fs.statSync(filePath).mtimeMs;
+    if (!dictCache[filePath] || dictCache[filePath].mtime !== mtime) {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      dictCache[filePath] = {
+        mtime,
+        words: Array.isArray(parsed) && parsed.length > 0 ? parsed : entry.fallback
+      };
     }
-    return fallbackArray;
+    return dictCache[filePath].words;
   } catch (err) {
-    return fallbackArray;
+    return entry.fallback;
   }
 }
 
-// Load dictionaries relative to this file
-const dictionaries = {
-  names: safeRequireJson('./data/names.json', ['Mike', 'alpha', 'beta']),
-  verbs: safeRequireJson('./data/verbs.json', ['remembering', 'builds', 'scales']),
-  adverbs: safeRequireJson('./data/adverbs.json', ['quickly', 'smoothly', 'natively']),
-  adjectives: safeRequireJson('./data/adjectives.json', ['modular', 'custom', 'flexible'])
-};
+/** Only accepts known category names (blocks things like "constructor"). */
+function resolveCategory(value) {
+  return Object.prototype.hasOwnProperty.call(dictionaryFiles, value) ? value : 'names';
+}
 
 /**
  * Returns 'sample' 50% of the time, or a random word from the requested dictionary category.
- * @param {string} category - 'names', 'verbs', 'adverbs', or 'adjectives'
  */
 function getWord(category = 'names') {
   if (Math.random() < 0.5) {
-    return 'Helloooooooo!';
+    return 'sample';
   }
+  const wordList = getDictionary(category);
+  return wordList[Math.floor(Math.random() * wordList.length)];
+}
 
-  const wordList = dictionaries[category] || dictionaries.names;
-  const randomIndex = Math.floor(Math.random() * wordList.length);
-  return wordList[randomIndex];
+/** Small deterministic string hash (FNV-1a). */
+function hashString(s) {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
 }
 
 /**
- * Escapes special characters for safe SVG string insertion
+ * Deterministic word picker: the same category + id (+ time window) always
+ * returns the same word, so an <img> and a CSS background using the same
+ * URL always show the same word.
+ *
+ * @param {string}  category
+ * @param {string}  id
+ * @param {number}  everySecs      0 = never rotates, N = new word every N seconds
+ * @param {boolean} alwaysFromJson true = never return the "sample" placeholder
+ */
+function pickWordById(category, id, everySecs, alwaysFromJson) {
+  const list = getDictionary(category);
+  const bucket = everySecs > 0 ? Math.floor(Date.now() / (everySecs * 1000)) : 0;
+  const h = hashString(category + ':' + id + ':' + bucket);
+  if (!alwaysFromJson && h % 2 === 0) return 'sample';
+  return list[(h >>> 1) % list.length];
+}
+
+/**
+ * Escapes special characters for safe SVG / Pango markup insertion
  */
 function escapeXml(unsafe) {
   return String(unsafe).replace(/[<>&'"]/g, (c) => {
@@ -112,57 +152,151 @@ function shuffleArray(array) {
 }
 
 // ==========================================
+// WORD TAG HELPERS
+// ==========================================
+
+/** Renders text with Pango (via sharp) as raw RGBA pixels on a transparent canvas. */
+async function renderRaw(str, fontPx, color) {
+  return sharp({
+    text: {
+      text: '<span foreground="' + escapeXml(color) + '">' + escapeXml(str) + '</span>',
+      font: 'Arial ' + fontPx,
+      dpi: 72, // 1pt = 1px at 72 dpi
+      rgba: true
+    }
+  }).raw().toBuffer({ resolveWithObject: true });
+}
+
+/** Finds the bounding box of the visible (non-transparent) pixels. */
+function inkBounds(data, info) {
+  const { width: W, height: H, channels: C } = info;
+  let minX = W, maxX = -1, minY = H, maxY = -1;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      if (data[(y * W + x) * C + (C - 1)] > 16) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  return { minX, maxX, minY, maxY };
+}
+
+// ==========================================
 // DYNAMIC WORD TAG ENDPOINT (PNG)
+//
+// Query params:
+//   type      names | verbs | adverbs | adjectives   (default names)
+//   text      fixed word (overrides everything else)
+//   id        same type + id (+ every) always gives the same word
+//   every     with id: rotate the word every N seconds (default 0 = never)
+//   sample    0 = always pick from the JSON (never the "sample" placeholder)
+//   capHeight height of the capital letters in px (default 12)
+//   case      "upper" to force CAPS (default: word exactly as written)
+//   captop    1 = keep the top at the cap line even if the word has no tall letters
+//   bg, color colours, e.g. %23000000
+//
+// The image is skintight: left/right edges touch the letters, the tallest
+// letter touches the top and the lowest descender touches the bottom.
 // ==========================================
 app.get('/word-tag.png', async (req, res) => {
   try {
-    const category = dictionaries[req.query.type] ? req.query.type : 'names';
-    const list = dictionaries[category];
+    const category = resolveCategory(req.query.type);
+    const list = getDictionary(category);
+    const fromJsonOnly = req.query.sample === '0';
+    const hasId = req.query.id !== undefined;
 
-    const raw = req.query.text ||
-      (req.query.sample === '0'
-        ? list[Math.floor(Math.random() * list.length)]
-        : getWord(category));
-    const text = String(raw).trim().toUpperCase();   // caps only, so ink height == cap height
+    let raw;
+    if (req.query.text) {
+      raw = req.query.text;
+    } else if (hasId) {
+      raw = pickWordById(
+        category,
+        String(req.query.id),
+        parseInt(req.query.every, 10) || 0,
+        fromJsonOnly
+      );
+    } else if (fromJsonOnly) {
+      raw = list[Math.floor(Math.random() * list.length)];
+    } else {
+      raw = getWord(category);
+    }
 
-    const capHeight = parseInt(req.query.capHeight, 10) || 12;   // X
+    const clean = String(raw).trim().slice(0, 60);
+    const text = req.query.case === 'upper' ? clean.toUpperCase() : clean;
+
+    const capHeight = Math.min(Math.max(parseInt(req.query.capHeight, 10) || 12, 4), 120); // X
     const bgColor   = req.query.bg || '#000000';
     const textColor = req.query.color || '#ffffff';
 
-    const fontPx = Math.round(capHeight / 0.716);    // Arial/Liberation cap height ≈ 0.716 em
+    // Render large for precise edges, then scale down. Keep the big render reasonable.
+    const baseFontPx = Math.round(capHeight / 0.716); // Arial/Liberation cap height ≈ 0.716 em
+    const SCALE = Math.min(8, Math.max(1, Math.floor(320 / baseFontPx)));
+    const fontPx = baseFontPx * SCALE;
 
-    // 1. Render the text alone on a transparent canvas
-    const textPng = await sharp({
-      text: {
-        text: `<span foreground="${escapeXml(textColor)}">${escapeXml(text)}</span>`,
-        font: `Arial ${fontPx}`,
-        dpi: 72,
-        rgba: true
-      }
-    }).png().toBuffer();
+    const word = await renderRaw(text, fontPx, textColor);
+    const ref  = await renderRaw('H', fontPx, textColor); // measures the cap height
 
-    // 2. Trim to the ink: width now = exactly the letters, left and right touching the edges
-    const { data, info } = await sharp(textPng)
-      .trim()
-      .toBuffer({ resolveWithObject: true });
-
-    // 3. Force the height to exactly X (fixes 1px rounding / round-letter overshoot)
-    let pipeline = sharp(data);
-    if (info.height !== capHeight) {
-      pipeline = pipeline.resize(info.width, capHeight, { fit: 'fill' });
+    const wb = inkBounds(word.data, word.info);
+    const hb = inkBounds(ref.data, ref.info);
+    if (wb.maxX < 0 || hb.maxX < 0) {
+      throw new Error('No ink found for "' + text + '"');
     }
 
-    // 4. Put it on the background colour. No padding, no rounded corners
-    const png = await pipeline
+    // Crop to the word's real ink on all 4 sides
+    const top = req.query.captop === '1' ? Math.min(wb.minY, hb.minY) : wb.minY;
+    const cropW = wb.maxX - wb.minX + 1;
+    const cropH = wb.maxY - top + 1;
+
+    // One scale for every word: capitals are always exactly capHeight px tall
+    const capPxBig = hb.maxY - hb.minY + 1;
+    const factor = capHeight / capPxBig;
+    const outW = Math.max(1, Math.round(cropW * factor));
+    const outH = Math.max(1, Math.round(cropH * factor));
+
+    const png = await sharp(word.data, {
+      raw: { width: word.info.width, height: word.info.height, channels: word.info.channels }
+    })
+      .extract({ left: wb.minX, top, width: cropW, height: cropH })
+      .resize(outW, outH, { fit: 'fill' })
       .flatten({ background: bgColor })
       .png({ compressionLevel: 9 })
       .toBuffer();
 
+    res.setHeader('X-Word', encodeURIComponent(text));
+    res.setHeader('X-Size', outW + 'x' + outH);
     res.setHeader('Content-Type', 'image/png');
-    res.send(png);
+    return res.send(png);
   } catch (err) {
     console.error('Error generating word tag:', err);
     res.status(500).send('Error generating word tag');
+  }
+});
+
+// ==========================================
+// 1. STATIC BACKGROUND TILE (PNG)
+// ==========================================
+app.get('/dither-bg.png', async (req, res) => {
+  try {
+    const width = 32;
+    const height = 32;
+    const level0Index = 0;
+
+    const svgString = '<svg width="' + width + '" height="' + height + '" xmlns="http://www.w3.org/2000/svg"><defs>' +
+      getDitherPatternSVG(level0Index) +
+      '</defs><rect width="100%" height="100%" fill="url(#ditherTile)"/></svg>';
+
+    const pngBuffer = await sharp(Buffer.from(svgString))
+      .png({ compressionLevel: 9 })
+      .toBuffer();
+
+    res.setHeader('Content-Type', 'image/png');
+    return res.send(pngBuffer);
+  } catch (err) {
+    console.error('Error generating background tile:', err);
+    res.status(500).send('Error generating dither background');
   }
 });
 
@@ -205,7 +339,7 @@ app.get('/dither-texture.png', async (req, res) => {
       const emptyBuffer = await sharp({
         create: { width: 1, height: 1, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } }
       }).png().toBuffer();
-      
+
       res.setHeader('Content-Type', 'image/png');
       return res.send(emptyBuffer);
     }
