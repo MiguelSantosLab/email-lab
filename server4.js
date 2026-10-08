@@ -28,7 +28,7 @@ function safeRequireJson(relativePath, fallbackArray) {
 
 // Load dictionaries relative to this file
 const dictionaries = {
-  names: safeRequireJson('./data/names.json', ['sample', 'alpha', 'beta']),
+  names: safeRequireJson('./data/names.json', ['Mike', 'alpha', 'beta']),
   verbs: safeRequireJson('./data/verbs.json', ['remembering', 'builds', 'scales']),
   adverbs: safeRequireJson('./data/adverbs.json', ['quickly', 'smoothly', 'natively']),
   adjectives: safeRequireJson('./data/adjectives.json', ['modular', 'custom', 'flexible'])
@@ -40,7 +40,7 @@ const dictionaries = {
  */
 function getWord(category = 'names') {
   if (Math.random() < 0.5) {
-    return 'sample';
+    return 'Helloooooooo!';
   }
 
   const wordList = dictionaries[category] || dictionaries.names;
