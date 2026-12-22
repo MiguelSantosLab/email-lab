@@ -115,9 +115,18 @@ app.use((req, res, next) => {
 // 1. Serve static files (like index4.html, CSS, JS) from current folder
 app.use(express.static(__dirname));
 
-// 2. Explicitly serve index4.html when requesting root '/'
+// 2. Serve index4.html at '/' and replace every __SEED__ with a fresh random
+//    value on each page load. Use it in word-tag ids, e.g. id=2-__SEED__, so the
+//    <img> and the CSS background share a word that changes on every refresh.
 app.get('/', (req, res) => {
-  res.sendFile(path.join(__dirname, 'index4.html'));
+  fs.readFile(path.join(__dirname, 'index4.html'), 'utf8', (err, html) => {
+    if (err) {
+      console.error('Error loading index4.html:', err);
+      return res.status(500).send('Error loading page');
+    }
+    const seed = Math.random().toString(36).slice(2, 8);
+    res.type('html').send(html.split('__SEED__').join(seed));
+  });
 });
 
 /**
